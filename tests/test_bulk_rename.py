@@ -17,13 +17,14 @@ Dependencies:
 import json
 import logging
 import os
+import runpy
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-from PIL import UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 
 from bulk_rename.main import (
     ALLOWED_SUFFIXES,
@@ -101,6 +102,50 @@ def sample_metadata():
             timestamp_source="EXIF DateTimeOriginal",
         ),
     ]
+
+
+class Eastern(tzinfo):
+    """US Eastern time in 2026, so tests don't depend on the machine's zone."""
+
+    def utcoffset(self, dt):
+        return timedelta(hours=-5) + self.dst(dt)
+
+    def dst(self, dt):
+        summer = datetime(2026, 3, 8, 2) <= dt.replace(tzinfo=None) < datetime(2026, 11, 1, 2)
+        return timedelta(hours=1 if summer else 0)
+
+    def tzname(self, dt):
+        return "EDT" if self.dst(dt) else "EST"
+
+
+@pytest.fixture
+def eastern():
+    """Make US Eastern the local time zone."""
+    with patch("bulk_rename.main.LOCAL_TIMEZONE", Eastern()):
+        yield
+
+
+def utc(*args):
+    """Build a UTC datetime."""
+    return datetime(*args, tzinfo=timezone.utc)
+
+
+def set_file_time(path, when):
+    """Set a file's modified time."""
+    os.utime(path, (when.timestamp(), when.timestamp()))
+
+
+def make_photo(path, taken=None, offset=None, software_time=None):
+    """Save a real JPEG with EXIF tags where cameras put them."""
+    exif = Image.Exif()
+    if taken:
+        exif.get_ifd(0x8769)[36867] = taken
+    if offset:
+        exif.get_ifd(0x8769)[36881] = offset
+    if software_time:
+        exif[306] = software_time
+    Image.new("RGB", (8, 8)).save(path, exif=exif)
+    return path
 
 
 # =============================================================================
@@ -324,50 +369,71 @@ class TestFallbackTimestamp:
 class TestExtractExifTimestamp:
     """Test extract_exif_timestamp function."""
 
-    def test_extracts_datetime_original(self, mock_logger):
-        mock_exif = {36867: "2023:10:15 12:30:45"}
-        with patch("bulk_rename.main.Image.open") as mock_open:
-            mock_img = MagicMock()
-            mock_img.getexif.return_value = mock_exif
-            mock_img.__enter__ = Mock(return_value=mock_img)
-            mock_img.__exit__ = Mock(return_value=False)
-            mock_open.return_value = mock_img
+    @pytest.mark.usefixtures("eastern")
+    @pytest.mark.parametrize("taken, offset, expected", [
+        ("2026:07:04 12:00:00", None, utc(2026, 7, 4, 16)),            # summer
+        ("2026:01:04 12:00:00", None, utc(2026, 1, 4, 17)),            # winter
+        ("2026:07:04 21:30:00", None, utc(2026, 7, 5, 1, 30)),         # next day in UTC
+        ("2026:07:04 21:30:00", "-07:00", utc(2026, 7, 5, 4, 30)),     # offset wins
+        ("2026:07:04 21:30:00", "bad", utc(2026, 7, 5, 1, 30)),        # malformed offset
+    ])
+    def test_capture_time_converted_to_utc(self, mock_logger, tmp_path, taken, offset, expected):
+        photo = make_photo(tmp_path / "IMG_0001.jpg", taken, offset)
+        result, source = extract_exif_timestamp(photo, mock_logger)
+        assert result == expected
+        assert source == "EXIF DateTimeOriginal"
 
-            result, source = extract_exif_timestamp(Path("/test.jpg"), mock_logger)
-            assert result == datetime(2023, 10, 15, 12, 30, 45, tzinfo=timezone.utc)
-            assert source == "EXIF DateTimeOriginal"
+    def test_default_zone_is_this_computers(self, mock_logger, tmp_path):
+        photo = make_photo(tmp_path / "IMG_0001.jpg", "2026:07:04 21:30:00")
+        result, _source = extract_exif_timestamp(photo, mock_logger)
+        assert result == datetime(2026, 7, 4, 21, 30).astimezone(timezone.utc)
 
-    def test_datetime_tag_ignored_falls_back_to_mtime(self, mock_logger, tmp_path):
-        # Tag 306 (DateTime) stores local time written by software — not used.
-        # When only tag 306 is present, must fall through to file mtime.
-        test_file = tmp_path / "test.jpg"
-        test_file.write_bytes(b"test")
-        mock_exif = {306: "2023:10:15 12:30:45"}
-        with patch("bulk_rename.main.Image.open") as mock_open:
-            mock_img = MagicMock()
-            mock_img.getexif.return_value = mock_exif
-            mock_img.__enter__ = Mock(return_value=mock_img)
-            mock_img.__exit__ = Mock(return_value=False)
-            mock_open.return_value = mock_img
+    @pytest.mark.parametrize("tags", [
+        {},
+        {"taken": "0000:00:00 00:00:00"},
+        # Tag 306 (DateTime) can be changed by editing software, so it's not used
+        {"software_time": "2023:10:15 12:30:45"},
+    ])
+    def test_no_capture_time_uses_file_time(self, mock_logger, tmp_path, tags):
+        photo = make_photo(tmp_path / "IMG_0001.jpg", **tags)
+        set_file_time(photo, utc(2026, 7, 4, 16))
 
-            result, source = extract_exif_timestamp(test_file, mock_logger)
-            assert isinstance(result, datetime)
-            assert source == "fallback"
+        entry = _extract_single_file_metadata(photo, mock_logger)
+        assert entry.timestamp == utc(2026, 7, 4, 16)
+        assert entry.metadata_reliable is False
+        mock_logger.exception.assert_not_called()
 
-    def test_no_exif_uses_fallback(self, mock_logger, tmp_path):
-        test_file = tmp_path / "test.jpg"
-        test_file.write_bytes(b"test")
-        mock_exif = {}
-        with patch("bulk_rename.main.Image.open") as mock_open:
-            mock_img = MagicMock()
-            mock_img.getexif.return_value = mock_exif
-            mock_img.__enter__ = Mock(return_value=mock_img)
-            mock_img.__exit__ = Mock(return_value=False)
-            mock_open.return_value = mock_img
+    @pytest.mark.usefixtures("eastern")
+    @pytest.mark.parametrize("output, expected", [
+        ("2026:07:04 21:30:00|-07:00\n", utc(2026, 7, 5, 4, 30)),
+        ("2026:07:04 21:30:00|\n", utc(2026, 7, 5, 1, 30)),
+        ("2026:07:04 21:30:00|-07:00\n|\n", utc(2026, 7, 5, 4, 30)),  # several images
+        ("|\n", None),
+    ])
+    def test_heic_capture_time(self, mock_logger, tmp_path, output, expected):
+        photo = tmp_path / "IMG_0001.HEIC"
+        photo.write_bytes(b"heic")
+        set_file_time(photo, utc(2026, 9, 1))
 
-            result, source = extract_exif_timestamp(test_file, mock_logger)
-            assert isinstance(result, datetime)
-            assert source == "fallback"
+        with patch("bulk_rename.main.subprocess.run", return_value=Mock(stdout=output)):
+            result, source = extract_exif_timestamp(photo, mock_logger)
+
+        assert result == (expected or utc(2026, 9, 1))
+        assert source == ("EXIF DateTimeOriginal" if expected else "fallback")
+
+    @pytest.mark.parametrize("error", [
+        FileNotFoundError("magick"),
+        subprocess.CalledProcessError(1, "magick"),
+    ])
+    def test_unreadable_heic_uses_file_time(self, mock_logger, tmp_path, error):
+        photo = tmp_path / "IMG_0001.heic"
+        photo.write_bytes(b"heic")
+
+        with patch("bulk_rename.main.subprocess.run", side_effect=error):
+            _result, source = extract_exif_timestamp(photo, mock_logger)
+
+        assert source == "fallback"
+        mock_logger.warning.assert_called_once()
 
     def test_unidentified_image_uses_fallback(self, mock_logger, tmp_path):
         test_file = tmp_path / "test.jpg"
@@ -530,6 +596,71 @@ class TestExtractVideoTimestamp:
                 result, source = extract_video_timestamp(test_file, mock_logger)
                 assert result == datetime(2023, 10, 15, 12, 0, 0, tzinfo=timezone.utc)
                 assert source == "ffprobe"
+
+
+@pytest.mark.usefixtures("eastern")
+class TestVideoLocalTime:
+    """Test detection of cameras that store local time in the UTC field."""
+
+    @pytest.mark.parametrize("stored, file_time, expected, corrected", [
+        # Local time in summer and winter
+        (utc(2026, 7, 4, 21, 30), utc(2026, 7, 5, 1, 30), utc(2026, 7, 5, 1, 30), True),
+        (utc(2026, 1, 4, 21, 30), utc(2026, 1, 5, 2, 30), utc(2026, 1, 5, 2, 30), True),
+        # Local time, and the file time is an hour late
+        (utc(2026, 7, 4, 21, 30), utc(2026, 7, 5, 2, 30), utc(2026, 7, 5, 1, 30), True),
+        # Real UTC, also with the file time an hour late
+        (utc(2026, 7, 5, 1, 30), utc(2026, 7, 5, 1, 30), utc(2026, 7, 5, 1, 30), False),
+        (utc(2026, 7, 5, 1, 30), utc(2026, 7, 5, 2, 30), utc(2026, 7, 5, 1, 30), False),
+        # File time says nothing: follow the standard
+        (utc(2026, 7, 4, 21, 30), utc(2026, 9, 1), utc(2026, 7, 4, 21, 30), False),
+    ])
+    @pytest.mark.parametrize("reader", ["propsys", "ffprobe"])
+    def test_detection(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+            self, mock_logger, tmp_path, reader, stored, file_time, expected, corrected):
+        video = tmp_path / "VID_0001.mp4"
+        video.write_bytes(b"video")
+        set_file_time(video, file_time)
+        ffprobe = json.dumps({"format": {"tags": {"creation_time": stored.isoformat()}}})
+
+        with patch("bulk_rename.main.WINDOWS_AVAILABLE", reader == "propsys"), \
+             patch("bulk_rename.main.pythoncom"), \
+             patch("bulk_rename.main.pscon"), \
+             patch("bulk_rename.main.propsys") as propsys, \
+             patch("bulk_rename.main.subprocess.run", return_value=Mock(stdout=ffprobe)):
+            store = propsys.SHGetPropertyStoreFromParsingName.return_value
+            store.GetValue.return_value.GetValue.return_value = stored
+            result, source = extract_video_timestamp(video, mock_logger)
+
+        assert result == expected
+        assert source == (f"{reader} (local time)" if corrected else reader)
+
+    @pytest.mark.parametrize("name, skipped", [
+        ("20260704-213000Z.mp4", True),   # stored time read as UTC
+        ("20260705-013000Z.mp4", True),   # stored time read as local time
+        ("20260705-023000Z.mp4", False),
+        ("20260705-013000Z.jpg", False),  # photos have no such doubt
+    ])
+    def test_corrected_name_kept_after_file_time_is_lost(self, mock_logger, name, skipped):
+        entry = FileMetadata(
+            original_path=Path(name),
+            timestamp=utc(2026, 7, 4, 21, 30),
+            extension=Path(name).suffix,
+            original_name=name,
+            metadata_reliable=True,
+            timestamp_source="ffprobe",
+        )
+        assert should_skip_file(entry, mock_logger)[0] is skipped
+
+    def test_name_with_uncorrected_time_is_repaired(self, mock_logger):
+        entry = FileMetadata(
+            original_path=Path("20260704-213000Z.mp4"),
+            timestamp=utc(2026, 7, 5, 1, 30),
+            extension=".mp4",
+            original_name="20260704-213000Z.mp4",
+            metadata_reliable=True,
+            timestamp_source="ffprobe (local time)",
+        )
+        assert should_skip_file(entry, mock_logger)[0] is False
 
 
 # =============================================================================
@@ -895,11 +1026,11 @@ class TestParseFilenameDate:
 
     def test_parses_valid_date(self):
         result = parse_filename_date("20231015-120000Z.jpg")
-        assert result == datetime(2023, 10, 15, tzinfo=timezone.utc)
+        assert result == datetime(2023, 10, 15, 12, tzinfo=timezone.utc)
 
     def test_parses_date_with_collision_suffix(self):
         result = parse_filename_date("20231015-120000Z-2.jpg")
-        assert result == datetime(2023, 10, 15, tzinfo=timezone.utc)
+        assert result == datetime(2023, 10, 15, 12, tzinfo=timezone.utc)
 
     def test_returns_none_for_no_match(self):
         result = parse_filename_date("IMG_1234.jpg")
@@ -1212,6 +1343,53 @@ class TestRenameFiles:
         assert (tmp_path / "20231015-120000Z-vacation.JPG").exists()
 
 
+@pytest.mark.usefixtures("eastern")
+class TestRenameRealPhotos:
+    """Run process_folder on real JPEGs."""
+
+    @staticmethod
+    def run(folder, logger, force=False):
+        """Commit one run and return the resulting file names."""
+        assert process_folder(str(folder), commit=True, logger=logger, force=force) == 0
+        return sorted(f.name for f in folder.iterdir())
+
+    def test_name_is_capture_time_not_file_time(self, mock_logger, tmp_path):
+        photo = make_photo(tmp_path / "IMG_0001.jpg", "2026:07:04 21:30:00")
+        set_file_time(photo, utc(2026, 9, 1))
+        assert self.run(tmp_path, mock_logger) == ["20260705-013000Z.jpg"]
+
+    def test_wrong_hour_is_repaired_and_label_kept(self, mock_logger, tmp_path):
+        make_photo(tmp_path / "20261017-155438Z-2024trip - A.jpg", "2026:10:17 10:54:38")
+        expected = ["20261017-145438Z-2024trip - A.jpg"]
+        assert self.run(tmp_path, mock_logger) == expected
+        assert self.run(tmp_path, mock_logger) == expected
+
+    def test_force_leaves_correct_names_alone(self, mock_logger, tmp_path):
+        for name in ("20260705-013000Z.jpg", "20260705-013000Z-2.jpg",
+                     "20260705-013000Z - A.jpg"):
+            make_photo(tmp_path / name, "2026:07:04 21:30:00").write_bytes(
+                (tmp_path / name).read_bytes() + name.encode())
+        before = {f.name: f.read_bytes() for f in tmp_path.iterdir()}
+
+        for _ in range(2):
+            self.run(tmp_path, mock_logger, force=True)
+            assert {f.name: f.read_bytes() for f in tmp_path.iterdir()} == before
+
+    def test_failed_rename_keeps_name_reserved(self, mock_logger, tmp_path):
+        make_photo(tmp_path / "20260705-013000Z.jpg", "2026:07:04 20:30:00")
+        make_photo(tmp_path / "IMG_0001.jpg", "2026:07:04 21:30:00")
+        real_rename = Path.rename
+
+        def rename(path, target):
+            if path.name == "20260705-013000Z.jpg":
+                raise OSError("in use")
+            return real_rename(path, target)
+
+        with patch.object(Path, "rename", rename):
+            names = self.run(tmp_path, mock_logger)
+        assert names == ["20260705-013000Z-2.jpg", "20260705-013000Z.jpg"]
+
+
 # =============================================================================
 # Tests for log_summary
 # =============================================================================
@@ -1481,6 +1659,14 @@ class TestMain:
                     mock_logger.assert_called_with(
                         "bulk-rename", verbose=True
                     )
+
+    def test_python_dash_m(self, tmp_path):
+        with patch("sys.argv", ["", "--folder", str(tmp_path)]):
+            with patch("bulk_rename.main.setup_logger") as mock_setup:
+                with pytest.raises(SystemExit) as exc_info:
+                    runpy.run_module("bulk_rename", run_name="__main__", alter_sys=True)
+        assert exc_info.value.code == 0
+        mock_setup.assert_called_with("bulk-rename", verbose=False)
 
     def test_commit_flag(self, tmp_path):
         with patch("sys.argv", ["bulk-rename", "--folder", str(tmp_path), "-c"]):

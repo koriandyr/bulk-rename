@@ -1175,7 +1175,8 @@ jobs:
         whl_file = glob.glob('dist/*.whl')[0]
         with zipfile.ZipFile(whl_file) as zf:
             files = zf.namelist()
-            expected = ['bulk_rename/', 'bulk_rename/__init__.py', 'bulk_rename/main.py']
+            expected = ['bulk_rename/', 'bulk_rename/__init__.py', 'bulk_rename/__main__.py',
+                        'bulk_rename/main.py']
             for exp in expected:
                 if not any(exp in f for f in files):
                     print(f'Missing expected file: {exp}')
@@ -1195,6 +1196,7 @@ jobs:
         pip install dist/*.whl
         # Test that the installed package works
         bulk-rename --help
+        python -m bulk_rename --help
         deactivate
 
     - name: Upload build artifacts

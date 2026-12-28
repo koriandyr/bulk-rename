@@ -12,13 +12,13 @@ Features:
     - Logs all actions to both console and a rotating log file.
 
 Usage:
-    python bulk_rename.py --folder <folder_path> [--commit]
+    python -m bulk_rename --folder <folder_path> [--commit]
 
 Dependencies:
     - Pillow
     - pywin32 (for win32com.propsys)
     - send2trash (for deleting files using the recycle bin, so recovery is possible)
-    - ImageMagick (for .heic conversion, must be installed and in PATH)
+    - ImageMagick (for .heic conversion and capture times, must be installed and in PATH)
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, tzinfo
 import importlib.metadata
 import logging
 import json
@@ -73,6 +73,21 @@ MAX_WORKERS = 8
 CONVERSION_TOOLS = (('.heic', 'magick'), ('.mov', 'ffmpeg'))
 TOOL_INSTALL_HINT = ("See the Requirements section of the README for install steps, "
                      "then open a new terminal.")
+
+# EXIF tags. The capture time and its offset are in the Exif sub-block (IFD),
+# not in the top-level block that Image.getexif() exposes directly.
+EXIF_IFD = 0x8769
+DATETIME_ORIGINAL = 36867
+OFFSET_TIME_ORIGINAL = 36881
+
+# Zone of times that were stored without one. None means this computer's zone,
+# with the daylight saving rule of the date being converted.
+LOCAL_TIMEZONE: Optional[tzinfo] = None
+
+# How far a video's time may be from its file time and still count as a match.
+# Allows for the recording's length and for file times that are an hour off
+# (Windows and FAT memory cards, around daylight saving changes).
+VIDEO_TIME_TOLERANCE = timedelta(minutes=90)
 
 
 @dataclass
@@ -176,14 +191,54 @@ def fallback_timestamp(path: Path,
                  fallback_utc.isoformat())
     return fallback_utc
 
+def local_to_utc(naive: datetime) -> datetime:
+    """Convert a time without a zone, read as local time, to UTC."""
+    if LOCAL_TIMEZONE is not None:
+        naive = naive.replace(tzinfo=LOCAL_TIMEZONE)
+    return naive.astimezone(timezone.utc)
+
+def parse_capture_time(raw: Optional[str], offset: Optional[str]) -> Optional[datetime]:
+    """Convert EXIF DateTimeOriginal to UTC, or return None if it is not usable.
+
+    EXIF stores the camera's local time. OffsetTimeOriginal gives its offset
+    from UTC; if that is missing or malformed, this computer's zone is assumed.
+    """
+    try:
+        taken = datetime.strptime(str(raw or "").strip("\0 "), "%Y:%m:%d %H:%M:%S")
+    except ValueError:  # Missing, or blank such as "0000:00:00 00:00:00"
+        return None
+    try:
+        zone = datetime.strptime(str(offset or "").strip("\0 "), "%z").tzinfo
+    except ValueError:
+        return local_to_utc(taken)
+    return taken.replace(tzinfo=zone).astimezone(timezone.utc)
+
+def read_image_capture_time(image_path: Path) -> Optional[datetime]:
+    """Read a photo's capture time in UTC using Pillow."""
+    with Image.open(image_path) as img_file:
+        details = img_file.getexif().get_ifd(EXIF_IFD)
+        return parse_capture_time(details.get(DATETIME_ORIGINAL),
+                                  details.get(OFFSET_TIME_ORIGINAL))
+
+def read_heic_capture_time(image_path: Path) -> Optional[datetime]:
+    """Read a .heic photo's capture time in UTC using ImageMagick.
+
+    Pillow cannot open .heic files.
+    """
+    result = subprocess.run(
+        ['magick', 'identify', '-quiet', '-ping', '-format',
+         '%[EXIF:DateTimeOriginal]|%[EXIF:OffsetTimeOriginal]\n', str(image_path)],
+        capture_output=True, text=True, errors='replace', check=True)
+    # A .heic can hold several images, with one line for each
+    raw, _, offset = result.stdout.partition('\n')[0].partition('|')
+    return parse_capture_time(raw, offset)
+
 def extract_exif_timestamp(image_path: Path,
                            logger: logging.Logger) -> Tuple[Optional[datetime], str]:
     """Extracts the original capture timestamp from an image's EXIF metadata,
-    normalized to UTC. Only uses DateTimeOriginal (tag 36867); EXIF DateTime
-    (tag 306) is intentionally ignored because it stores local time written by
-    editing software rather than the camera's capture time, and stamping it with
-    UTC would produce an incorrect Z-suffixed filename. Falls back to file mtime
-    converted to UTC when DateTimeOriginal is absent.
+    converted to UTC. Only uses DateTimeOriginal (tag 36867); EXIF DateTime
+    (tag 306) is intentionally ignored because editing software can change it.
+    Falls back to file mtime converted to UTC when DateTimeOriginal is absent.
 
     Args:
         image_path (Path): Path to the image file (e.g., JPEG, HEIC).
@@ -193,29 +248,21 @@ def extract_exif_timestamp(image_path: Path,
         datetime or None: The extracted timestamp in UTC if available,
         otherwise fallback timestamp in UTC.
     """
-    datetime_original_tag = 36867  # DateTimeOriginal
-
     try:
-        with Image.open(image_path) as img_file:
-            exif = img_file.getexif()
-            raw_ts = None
+        if image_path.suffix.lower() == '.heic':
+            utc_dt = read_heic_capture_time(image_path)
+        else:
+            utc_dt = read_image_capture_time(image_path)
+        if utc_dt:
+            logger.debug("%s timestamp extracted from EXIF DateTimeOriginal: %s",
+                         image_path.name,
+                         utc_dt.isoformat())
+            return utc_dt, "EXIF DateTimeOriginal"
 
-            if datetime_original_tag in exif:
-                raw_ts = exif[datetime_original_tag]
-                source = "EXIF DateTimeOriginal"
-            else:
-                raw_ts = None
-                source = "no EXIF timestamp"
-
-            if raw_ts:
-                naive_dt = datetime.strptime(raw_ts, "%Y:%m:%d %H:%M:%S")
-                utc_dt = naive_dt.replace(tzinfo=timezone.utc)
-                logger.debug("%s timestamp extracted from %s: %s",
-                             image_path.name,
-                             source,
-                             utc_dt.isoformat())
-                return utc_dt, source
-
+    except (FileNotFoundError, subprocess.CalledProcessError) as e:
+        logger.warning("%s capture time could not be read: %s, using fallback timestamp",
+                       image_path.name,
+                       e)
     except UnidentifiedImageError as e:
         file_size = image_path.stat().st_size
         mime_type, _ = mimetypes.guess_type(image_path)
@@ -234,6 +281,29 @@ def extract_exif_timestamp(image_path: Path,
                  image_path.name,
                  fallback_dt.isoformat())
     return fallback_dt, 'fallback'
+
+def resolve_video_time(utc_dt: datetime,
+                       source: str,
+                       video_path: Path,
+                       logger: logging.Logger) -> tuple[datetime, str]:
+    """Correct a video time that the camera stored as local time instead of UTC.
+
+    The MP4 standard says the stored time is UTC, but some cameras write local
+    time. It is read as local time only if that matches the file's modified time
+    and reading it as UTC does not. In all other cases the standard is followed.
+
+    Returns:
+        Tuple of (UTC time, source), with the source marked if corrected.
+    """
+    as_local = local_to_utc(utc_dt.replace(tzinfo=None))
+    file_time = datetime.fromtimestamp(video_path.stat().st_mtime, tz=timezone.utc)
+    if (abs(file_time - as_local) <= VIDEO_TIME_TOLERANCE
+            < abs(file_time - utc_dt)):
+        logger.debug("%s stores local time as UTC, corrected to %s",
+                     video_path.name,
+                     as_local.isoformat())
+        return as_local, f"{source} (local time)"
+    return utc_dt, source
 
 def extract_video_timestamp(video_path: Path,
                             logger: logging.Logger) -> tuple[Optional[datetime], str]:
@@ -264,7 +334,7 @@ def extract_video_timestamp(video_path: Path,
                     logger.debug(("%s timestamp extracted from propsys: %s"),
                                  video_path.name,
                                  utc_dt.isoformat())
-                    return utc_dt, 'propsys'
+                    return resolve_video_time(utc_dt, 'propsys', video_path, logger)
             finally:
                 # Always uninitialize COM when done
                 pythoncom.CoUninitialize()  # pylint: disable=no-member
@@ -299,7 +369,7 @@ def extract_video_timestamp(video_path: Path,
             logger.debug("%s timestamp extracted from ffprobe: %s",
                          video_path.name,
                          utc_dt.isoformat())
-            return utc_dt, 'ffprobe'
+            return resolve_video_time(utc_dt, 'ffprobe', video_path, logger)
     # OSError: ffprobe not installed; ValueError: empty/unparseable output
     except (subprocess.SubprocessError, OSError, ValueError) as e:
         logger.warning("%s ffprobe failed: %s, using fallback timestamp",
@@ -469,7 +539,7 @@ def convert_mov_to_mp4(src_path: Path,
 
 # Precompiled patterns for filename matching
 PATTERNS_TO_RENAME = [
-    re.compile(r'^(IM_|IMG_|IMG_E|VD_)\d+', re.I),
+    re.compile(r'^(IM_|IMG_|IMG_E|VD_|VID_)\d+', re.I),
     re.compile(r'^(\d{8})-\d+', re.I),
     re.compile(r'^\d+(_\d+)?', re.I),
     re.compile(r'^[A-Z]{4}\d{4}', re.I),
@@ -479,15 +549,18 @@ PATTERNS_TO_RENAME = [
     re.compile(r'^[A-Z]{3}\d+', re.I),
     re.compile(r'^genMid\.', re.I),
 ]
-DEST_PATTERN = re.compile(r'^(\d{8})-(\d{6})Z(-\d+)?', re.I)
+# The optional group is the tool's own collision number (-2 to -999). Other
+# digits after the Z, as in "Z-2024trip", belong to the user's label.
+DEST_PATTERN = re.compile(r'^(\d{8})-(\d{6})Z(-(?:[2-9]|[1-9]\d{1,2})(?!\w))?', re.I)
 
 
 def parse_filename_date(filename: str) -> Optional[datetime]:
-    """Extract date from filename matching YYYYMMDD-HHMMSSZ pattern."""
+    """Extract the UTC date and time from a YYYYMMDD-HHMMSSZ filename."""
     match = DEST_PATTERN.search(filename)
     if match:
         try:
-            return datetime.strptime(match.group(1), "%Y%m%d").replace(tzinfo=timezone.utc)
+            return datetime.strptime(match.group(1) + match.group(2),
+                                     "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
         except ValueError:
             return None
     return None
@@ -540,6 +613,21 @@ def convert_files(metadata_list: list[FileMetadata],
     return heic_count, mov_count
 
 
+def filename_time_matches(filename_dt: Optional[datetime], entry: FileMetadata) -> bool:
+    """Check if the time in a filename is the file's time, to the second.
+
+    A video that stores local time can only be recognized while it has its
+    original file time, which converting or copying can change. So a video name
+    that equals the local reading of the stored time also counts as correct.
+    """
+    timestamp = entry.timestamp.replace(microsecond=0)
+    if filename_dt == timestamp:
+        return True
+    return (entry.original_path.suffix.lower() in VIDEO_FORMATS
+            and not entry.timestamp_source.endswith("(local time)")
+            and filename_dt == local_to_utc(timestamp.replace(tzinfo=None)))
+
+
 def should_skip_file(entry: FileMetadata,
                      logger: logging.Logger,
                      force: bool = False) -> tuple[bool, str, Optional[str]]:
@@ -572,15 +660,14 @@ def should_skip_file(entry: FileMetadata,
                 logger.debug("Skipping %s: metadata unavailable, trusting filename", filename)
                 return True, '', 'already_renamed'
 
-            if filename_dt and filename_dt.date() <= entry.timestamp.date():
-                logger.debug(("Skipping %s: filename date is earlier than or matches "
-                              "metadata timestamp"), filename)
+            if filename_time_matches(filename_dt, entry):
+                logger.debug("Skipping %s: filename matches metadata timestamp", filename)
                 return True, '', 'already_renamed'
 
         if force:
             logger.info("Force re-renaming already-renamed file: %s", filename)
         else:
-            logger.info("Renaming %s: filename date mismatch with actual timestamp", filename)
+            logger.info("Renaming %s: filename time differs from metadata timestamp", filename)
         return False, filename[match.end():], None
 
     return False, matched_pattern.sub('', filename), None
@@ -621,6 +708,9 @@ def rename_files(metadata_list: list[FileMetadata],
         time_str = entry.timestamp.strftime("%H%M%S")
         dst_name = f"{prefix}-{time_str}Z{extra_text}"
 
+        # A file's own name is not a collision
+        existing_names.discard(entry.original_path.name)
+
         if dst_name in existing_names:
             collision = 2
             while True:
@@ -630,10 +720,10 @@ def rename_files(metadata_list: list[FileMetadata],
                 collision += 1
 
         if rename_file(entry.original_path, folder_path / dst_name, commit=commit, logger=logger):
-            # Update cache: remove old name, add new name
-            existing_names.discard(entry.original_path.name)
             existing_names.add(dst_name)
             rename_count += 1
+        else:
+            existing_names.add(entry.original_path.name)
 
     return rename_count
 
@@ -826,6 +916,8 @@ def main():
         sys.exit(1)
 
     script_name = os.path.basename(sys.argv[0])
+    if script_name == '__main__.py':  # Started with python -m bulk_rename
+        script_name = 'bulk-rename'
     logger = setup_logger(script_name, verbose=args.verbose)
     logger.info("*** Starting script: %s ***", script_name)
     logger.info("Version: %s", importlib.metadata.version('bulk-rename'))

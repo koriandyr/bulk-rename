@@ -24,13 +24,13 @@
   - Appends a numeric suffix on collisions (e.g., `20231015-143022Z-2`)
   - Preserves extra text from original filenames (e.g., `IMG_1234-edited.jpg` → `20231015-143022Z-edited.jpg`)
   - Only renames files matching specific patterns (e.g., `IMG_`, `VID_`, `DSC_`, camera prefixes, numeric prefixes)
-  - Smart skipping: already-renamed files (matching `YYYYMMDD-HHMMSSZ` pattern) are skipped unless metadata indicates the filename is stale, or `--force` is used to reprocess them unconditionally
+  - Smart skipping: already-renamed files (matching `YYYYMMDD-HHMMSSZ` pattern) are skipped unless their metadata gives a different time, or `--force` is used to reprocess them unconditionally
 
 - **Metadata Extraction**:
   - Parallel processing using ThreadPoolExecutor for efficient I/O-bound metadata extraction
   - Extracts creation timestamps from EXIF data (for images) or video metadata
   - Falls back to file modification time if metadata is unavailable
-  - Timestamps normalized to UTC throughout processing
+  - Timestamps converted to UTC (see [Time Zones](#time-zones))
   - Uses Windows Property System (propsys) or FFprobe for video timestamps
   - Tracks metadata reliability with `metadata_reliable` flag
 
@@ -38,7 +38,7 @@
   - Dry-run mode by default (`--commit` flag required to apply changes)
   - Logs all actions to console and rotating log file (10-day retention)
   - Uses Recycle Bin for file deletions (fully recoverable)
-  - Skips renaming if filename date matches or is earlier than metadata date (override with `--force`)
+  - Skips already-renamed files whose name matches the metadata time to the second, or that have no metadata time (override with `--force`)
   - Comprehensive error handling with detailed logging
 
 - **Supported Formats**:
@@ -71,7 +71,7 @@
 | Requirement | Version | Used for | Installed by |
 |---|---|---|---|
 | Python | 3.12 or newer (3.15 recommended) | Running the tool | You (see below) |
-| ImageMagick (`magick`) | 7.x | Converting `.heic` → `.jpg` | You (see below) |
+| ImageMagick (`magick`) | 7.x | Converting `.heic` → `.jpg`, and reading `.heic` capture times | You (see below) |
 | FFmpeg (`ffmpeg`, `ffprobe`) | Any recent release | Converting `.mov` → `.mp4`, and reading video timestamps | You (see below) |
 | Pillow, send2trash, pywin32 (Windows only) | See `requirements.txt` | EXIF reading, Recycle Bin, Windows metadata | `pip`, automatically |
 
@@ -81,7 +81,8 @@
 - **`magick` / `ffmpeg` missing:** if the folder has `.heic` or `.mov` files to
   convert, a `--commit` run stops **before making any changes** and names the
   missing tool. A dry run shows a warning instead. To rename without
-  converting, use `--no-convert`.
+  converting, use `--no-convert`. Without `magick`, `.heic` files then get their
+  file system timestamp instead of their capture time.
 - **`ffprobe` missing:** the run continues with a warning. Videos whose
   creation date can't be read another way (from Windows metadata, on Windows)
   get their file system timestamp instead, which may be less accurate.
@@ -270,10 +271,28 @@ bulk-rename --folder "C:\Users\Username\Pictures\Vacation" --commit
 2. **File Conversion**: Converts HEIC images to JPEG and MOV videos to MP4 (unless `--no-convert`)
 3. **File Renaming**: Renames files matching predefined patterns using the format `YYYYMMDD-HHMMSSZ[-N][EXTRA_TEXT]`, where the timestamp is the file's creation time normalized to UTC and `-N` is an incrementing sequence number appended only when multiple files collide on the same second
 
+### Time Zones
+
+Names are always in UTC, marked with `Z`. A photo taken at 21:30 on July 4 in
+New York (UTC-4) is named `20260705-013000Z.jpg`.
+
+- **Photos:** EXIF stores the camera's local time (`DateTimeOriginal`). If the
+  photo also records its UTC offset, as phones usually do, that offset is used.
+  Otherwise the time is read in **this computer's time zone**, with the daylight
+  saving rule of the capture date. If the camera was set to another zone, the
+  name will be off by the difference.
+- **Videos:** The stored time is UTC by the MP4 standard, but some cameras write
+  local time there. A video's time is read as local time only if that falls
+  within 90 minutes of the file's modified time and reading it as UTC does not.
+  Copying or editing a video in a way that changes its modified time prevents
+  this check, so rename videos before doing that. The check also can't tell the
+  two apart where local time is within about 90 minutes of UTC.
+- **No metadata time:** The file's modified time is used.
+
 ### Renaming Patterns
 
 Files are renamed only if they match these patterns:
-- `IM_`, `IMG_`, `IMG_E`, `VD_` followed by digits
+- `IM_`, `IMG_`, `IMG_E`, `VD_`, `VID_` followed by digits
 - `DSC_` followed by digits
 - Three letters followed by digits (e.g., `DSC00002`, `MAH00003` — common camera filename prefixes)
 - `genMid.` (Facebook/Messenger media filenames)
@@ -290,7 +309,7 @@ Files are renamed only if they match these patterns:
 - `IMG_5678.jpg` (taken 2023-10-15 09:12:05 UTC)
 - `IMG_1234-edited.jpg` (taken 2023-10-15 14:30:22 UTC, with extra text)
 - `VID_0001.mov` (taken 2023-10-16 08:00:00 UTC)
-- `photo.heic` (taken 2023-10-17 11:45:30 UTC)
+- `IMG_0042.heic` (taken 2023-10-17 11:45:30 UTC)
 - `20231018-120000Z.jpg` (already renamed, taken 2023-10-18)
 
 **After processing:**
@@ -298,12 +317,12 @@ Files are renamed only if they match these patterns:
 - `20231015-091205Z.jpg` (from IMG_5678.jpg)
 - `20231015-143022Z-edited.jpg` (from IMG_1234-edited.jpg, extra text preserved; `-2` collision suffix inserted before the extra text if the timestamp also collides)
 - `20231016-080000Z.mp4` (converted from VID_0001.mov)
-- `20231017-114530Z.jpg` (converted from photo.heic)
+- `20231017-114530Z.jpg` (converted from IMG_0042.heic)
 - `20231018-120000Z.jpg` (skipped, already in correct format; use `--force` to re-rename anyway)
 
 ## Logging
 
-The script creates a rotating log file (`bulk_rename.log`) that keeps 10 days of logs with automatic daily rotation. All actions are logged with timestamps, including:
+The script creates a rotating log file (`bulk-rename.log`) that keeps 10 days of logs with automatic daily rotation. All actions are logged with timestamps, including:
 
 - File conversions (HEIC→JPG, MOV→MP4)
 - Rename operations (both dry-run and committed)
@@ -483,7 +502,7 @@ The script is organized around three main phases:
 
 ### Log Analysis
 
-Check the log file (`bulk_rename.log`) for detailed error messages and processing information. The log includes:
+Check the log file (`bulk-rename.log`) for detailed error messages and processing information. The log includes:
 - Timestamp sources for each file
 - Skip reasons for files not processed
 - Detailed error messages with stack traces
