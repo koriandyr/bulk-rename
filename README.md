@@ -5,7 +5,7 @@
 [![SAST](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/koriandyr/11652bed39b7fe5a00b8313460f88a89/raw/bulk-rename-sast.json)](https://github.com/koriandyr/bulk-rename/actions/workflows/ci.yml)
 [![SCA](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/koriandyr/11652bed39b7fe5a00b8313460f88a89/raw/bulk-rename-sca.json)](https://github.com/koriandyr/bulk-rename/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/downloads/)
+[![Python Version](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/downloads/)
 [![PyPI Package](https://img.shields.io/badge/PyPI-coming%20soon-lightgrey)](https://pypi.org/)
 
 > A Python package for intelligently batch renaming media files based on creation dates with automatic format conversion
@@ -24,13 +24,13 @@
   - Appends a numeric suffix on collisions (e.g., `20231015-143022Z-2`)
   - Preserves extra text from original filenames (e.g., `IMG_1234-edited.jpg` → `20231015-143022Z-edited.jpg`)
   - Only renames files matching specific patterns (e.g., `IMG_`, `VID_`, `DSC_`, camera prefixes, numeric prefixes)
-  - Smart skipping: already-renamed files (matching `YYYYMMDD-HHMMSSZ` pattern) are skipped unless metadata indicates the filename is stale, or `--force` is used to reprocess them unconditionally
+  - Smart skipping: already-renamed files (matching `YYYYMMDD-HHMMSSZ` pattern) are skipped unless their metadata gives a different time, or `--force` is used to reprocess them unconditionally
 
 - **Metadata Extraction**:
   - Parallel processing using ThreadPoolExecutor for efficient I/O-bound metadata extraction
   - Extracts creation timestamps from EXIF data (for images) or video metadata
   - Falls back to file modification time if metadata is unavailable
-  - Timestamps normalized to UTC throughout processing
+  - Timestamps converted to UTC (see [Time Zones](#time-zones))
   - Uses Windows Property System (propsys) or FFprobe for video timestamps
   - Tracks metadata reliability with `metadata_reliable` flag
 
@@ -38,7 +38,7 @@
   - Dry-run mode by default (`--commit` flag required to apply changes)
   - Logs all actions to console and rotating log file (10-day retention)
   - Uses Recycle Bin for file deletions (fully recoverable)
-  - Skips renaming if filename date matches or is earlier than metadata date (override with `--force`)
+  - Skips already-renamed files whose name matches the metadata time to the second, or that have no metadata time (override with `--force`)
   - Comprehensive error handling with detailed logging
 
 - **Supported Formats**:
@@ -61,73 +61,157 @@
 - [Development](#development)
 - [Contributing](#contributing)
 - [License](#license)
+- [Troubleshooting](#troubleshooting)
+
+## Requirements
+
+> **Install these before installing bulk-rename.** `pip` installs the Python
+> packages automatically, but it cannot install the external tools below.
+
+| Requirement | Version | Used for | Installed by |
+|---|---|---|---|
+| Python | 3.12 or newer (3.15 recommended) | Running the tool | You (see below) |
+| ImageMagick (`magick`) | 7.x | Converting `.heic` → `.jpg`, and reading `.heic` capture times | You (see below) |
+| FFmpeg (`ffmpeg`, `ffprobe`) | Any recent release | Converting `.mov` → `.mp4`, and reading video timestamps | You (see below) |
+| Pillow, send2trash, pywin32 (Windows only) | See `requirements.txt` | EXIF reading, Recycle Bin, Windows metadata | `pip`, automatically |
+
+**ImageMagick and FFmpeg must be on your `PATH`.** The tool runs `magick`,
+`ffmpeg` and `ffprobe` as commands, and checks for them at startup:
+
+- **`magick` / `ffmpeg` missing:** if the folder has `.heic` or `.mov` files to
+  convert, a `--commit` run stops **before making any changes** and names the
+  missing tool. A dry run shows a warning instead. To rename without
+  converting, use `--no-convert`. Without `magick`, `.heic` files then get their
+  file system timestamp instead of their capture time.
+- **`ffprobe` missing:** the run continues with a warning. Videos whose
+  creation date can't be read another way (from Windows metadata, on Windows)
+  get their file system timestamp instead, which may be less accurate.
+
+### 1. Install Python
+
+- **Windows**: Use the installer from [python.org](https://www.python.org/downloads/windows/).
+  We don't recommend the
+  Microsoft Store version: it puts installed commands in a folder that isn't
+  on `PATH`, so `bulk-rename` isn't found after install.
+- **macOS**: `brew install python`
+- **Linux**: Use your distribution's `python3` package (3.12+), plus `python3-venv` on Debian/Ubuntu.
+
+### 2. Install ImageMagick and FFmpeg
+
+| Platform | Commands |
+|---|---|
+| **Windows** | `winget install ImageMagick.ImageMagick`<br>`winget install Gyan.FFmpeg` |
+| **macOS** | `brew install imagemagick ffmpeg` |
+| **Debian/Ubuntu** | `sudo apt-get install imagemagick ffmpeg` |
+| **Fedora/RHEL** | `sudo dnf install ImageMagick ffmpeg` |
+
+`ffprobe` ships with FFmpeg. You don't install it separately.
+
+You can also download installers from [imagemagick.org](https://imagemagick.org/script/download.php)
+and [ffmpeg.org](https://ffmpeg.org/download.html). If you do, make sure their
+`bin` folders are added to `PATH`.
+
+**Open a new terminal afterwards**, because a terminal that's already open
+won't see `PATH` changes. Then check all three commands:
+
+```bash
+magick -version
+ffmpeg -version
+ffprobe -version
+```
 
 ## Installation
 
-### Prerequisites
+### Option 1: Install as a Command with pipx (Recommended)
 
-**Required External Tools:**
+[pipx](https://pipx.pypa.io/) installs Python command-line tools in their own
+isolated environment and puts the command on your `PATH`. After installing,
+`bulk-rename` works in any terminal, from any folder, and after a reboot.
+You don't need to activate anything.
 
-- **ImageMagick** - For HEIC to JPEG conversion
-  - **Windows**: Download from [imagemagick.org](https://imagemagick.org/script/download.php)
-  - **macOS**: `brew install imagemagick`
-  - **Linux**: `sudo apt-get install imagemagick` or `sudo yum install ImageMagick`
+**1. Install pipx (one time):**
 
-- **FFmpeg** - For video processing and conversion
-  - **Windows**: Download from [ffmpeg.org](https://ffmpeg.org/download.html) or `choco install ffmpeg`
-  - **macOS**: `brew install ffmpeg`
-  - **Linux**: `sudo apt-get install ffmpeg` or `sudo yum install ffmpeg`
+| Platform | Commands |
+|---|---|
+| **Windows** | `py -m pip install --user pipx`<br>`py -m pipx ensurepath` |
+| **macOS** | `brew install pipx`<br>`pipx ensurepath` |
+| **Debian/Ubuntu** | `sudo apt-get install pipx`<br>`pipx ensurepath` |
 
-**Python Requirements:**
-- Python 3.9 or higher
-- pip package manager
+`ensurepath` adds pipx's command folder to your `PATH`. **Open a new terminal**
+afterwards. On Windows, use `py -m pipx` in place of `pipx` if the `pipx`
+command itself isn't found.
 
-### Installation Options
-
-#### Option 1: Install from Source (Recommended)
+**2. Install bulk-rename:**
 
 ```bash
-# Clone the repository
+pipx install git+https://github.com/koriandyr/bulk-rename.git
+```
+
+Or, from a cloned copy of the repository, run `pipx install .` in its folder.
+
+**Updating and removing:**
+
+```bash
+pipx reinstall bulk-rename   # pick up the latest version
+pipx uninstall bulk-rename
+```
+
+### Option 2: Install from Source into a Virtual Environment
+
+Use this option if you'd rather manage the environment yourself. The
+`bulk-rename` command is only available while the environment is active.
+
+**Windows (PowerShell or Command Prompt):**
+
+```powershell
 git clone https://github.com/koriandyr/bulk-rename.git
 cd bulk-rename
 
-# Install in development mode
-pip install -e .
+py -m venv .venv
+.venv\Scripts\activate
 
-# Or install as a package
 pip install .
 ```
 
-#### Option 2: Install from PyPI (Coming Soon)
+**macOS / Linux:**
 
 ```bash
-pip install bulk-rename
-```
-
-#### Option 3: Run Without Installation
-
-```bash
-# Clone the repository
 git clone https://github.com/koriandyr/bulk-rename.git
 cd bulk-rename
 
-# Install dependencies
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
 
-# Run as a module
+pip install .
+```
+
+Activate the environment again (`.venv\Scripts\activate` or
+`source .venv/bin/activate`) in each new terminal before running `bulk-rename`.
+If you're working on the code, use `pip install -e .` instead (see [Development](#development)).
+
+### Option 3: Install from PyPI (Coming Soon)
+
+```bash
+pipx install bulk-rename
+```
+
+### Option 4: Run Without Installing the Command
+
+Inside an activated virtual environment:
+
+```bash
+pip install -r requirements.txt
 python -m bulk_rename --folder /path/to/media/folder
 ```
 
 ### Verify Installation
 
 ```bash
-# Check that bulk-rename is available
 bulk-rename --help
-
-# Verify external dependencies
-magick --version
-ffmpeg -version
 ```
+
+If you see `'bulk-rename' is not recognized` or `command not found`, see
+[Troubleshooting](#troubleshooting).
 
 ## Quick Start
 
@@ -187,10 +271,28 @@ bulk-rename --folder "C:\Users\Username\Pictures\Vacation" --commit
 2. **File Conversion**: Converts HEIC images to JPEG and MOV videos to MP4 (unless `--no-convert`)
 3. **File Renaming**: Renames files matching predefined patterns using the format `YYYYMMDD-HHMMSSZ[-N][EXTRA_TEXT]`, where the timestamp is the file's creation time normalized to UTC and `-N` is an incrementing sequence number appended only when multiple files collide on the same second
 
+### Time Zones
+
+Names are always in UTC, marked with `Z`. A photo taken at 21:30 on July 4 in
+New York (UTC-4) is named `20260705-013000Z.jpg`.
+
+- **Photos:** EXIF stores the camera's local time (`DateTimeOriginal`). If the
+  photo also records its UTC offset, as phones usually do, that offset is used.
+  Otherwise the time is read in **this computer's time zone**, with the daylight
+  saving rule of the capture date. If the camera was set to another zone, the
+  name will be off by the difference.
+- **Videos:** The stored time is UTC by the MP4 standard, but some cameras write
+  local time there. A video's time is read as local time only if that falls
+  within 90 minutes of the file's modified time and reading it as UTC does not.
+  Copying or editing a video in a way that changes its modified time prevents
+  this check, so rename videos before doing that. The check also can't tell the
+  two apart where local time is within about 90 minutes of UTC.
+- **No metadata time:** The file's modified time is used.
+
 ### Renaming Patterns
 
 Files are renamed only if they match these patterns:
-- `IM_`, `IMG_`, `IMG_E`, `VD_` followed by digits
+- `IM_`, `IMG_`, `IMG_E`, `VD_`, `VID_` followed by digits
 - `DSC_` followed by digits
 - Three letters followed by digits (e.g., `DSC00002`, `MAH00003` — common camera filename prefixes)
 - `genMid.` (Facebook/Messenger media filenames)
@@ -207,7 +309,7 @@ Files are renamed only if they match these patterns:
 - `IMG_5678.jpg` (taken 2023-10-15 09:12:05 UTC)
 - `IMG_1234-edited.jpg` (taken 2023-10-15 14:30:22 UTC, with extra text)
 - `VID_0001.mov` (taken 2023-10-16 08:00:00 UTC)
-- `photo.heic` (taken 2023-10-17 11:45:30 UTC)
+- `IMG_0042.heic` (taken 2023-10-17 11:45:30 UTC)
 - `20231018-120000Z.jpg` (already renamed, taken 2023-10-18)
 
 **After processing:**
@@ -215,12 +317,12 @@ Files are renamed only if they match these patterns:
 - `20231015-091205Z.jpg` (from IMG_5678.jpg)
 - `20231015-143022Z-edited.jpg` (from IMG_1234-edited.jpg, extra text preserved; `-2` collision suffix inserted before the extra text if the timestamp also collides)
 - `20231016-080000Z.mp4` (converted from VID_0001.mov)
-- `20231017-114530Z.jpg` (converted from photo.heic)
+- `20231017-114530Z.jpg` (converted from IMG_0042.heic)
 - `20231018-120000Z.jpg` (skipped, already in correct format; use `--force` to re-rename anyway)
 
 ## Logging
 
-The script creates a rotating log file (`bulk_rename.log`) that keeps 10 days of logs with automatic daily rotation. All actions are logged with timestamps, including:
+The script creates a rotating log file (`bulk-rename.log`) that keeps 10 days of logs with automatic daily rotation. All actions are logged with timestamps, including:
 
 - File conversions (HEIC→JPG, MOV→MP4)
 - Rename operations (both dry-run and committed)
@@ -242,9 +344,12 @@ Logs are written to both console and file for convenient monitoring.
 
 ### Setup
 
-For development, install additional dependencies:
+For development, create and activate a virtual environment (see
+[Installation](#installation)), then install the package in editable mode with
+the dev dependencies:
 
 ```bash
+pip install -e .
 pip install -r requirements-dev.txt
 ```
 
@@ -384,8 +489,12 @@ The script is organized around three main phases:
 
 ### Common Issues
 
-1. **"magick command not found"**: Ensure ImageMagick is installed and in PATH
-2. **"ffmpeg command not found"**: Ensure FFmpeg is installed and in PATH
+1. **`'bulk-rename' is not recognized` / `command not found` after `pip install`**:
+   - If you installed with pipx: run `pipx ensurepath` (or `py -m pipx ensurepath`), then open a new terminal.
+   - If you installed into a virtual environment: activate it (`.venv\Scripts\activate` or `source .venv/bin/activate`).
+   - If you installed without a virtual environment, look for this pip warning: *"The script bulk-rename.exe is installed in '...\Scripts' which is not on PATH"*. Add that folder to `PATH`, or reinstall inside a virtual environment. This happens most often with the Microsoft Store version of Python.
+   - As a workaround, `python -m bulk_rename` always works.
+2. **"Required tool not found on PATH" or "ffprobe was not found on PATH"**: Install the missing tool (see [Requirements](#requirements)), then open a new terminal and confirm `magick -version` / `ffprobe -version` work.
 3. **Permission errors**: Ensure write access to the target folder
 4. **No files processed**: Check that files match supported formats and naming patterns
 5. **Tests fail on Windows**: Ensure pywin32 is properly installed (`pip install pywin32`)
@@ -393,9 +502,8 @@ The script is organized around three main phases:
 
 ### Log Analysis
 
-Check the log file (`bulk_rename.log`) for detailed error messages and processing information. The log includes:
+Check the log file (`bulk-rename.log`) for detailed error messages and processing information. The log includes:
 - Timestamp sources for each file
 - Skip reasons for files not processed
 - Detailed error messages with stack traces
-- Processing statistics summary</content>
-<parameter name="filePath">e:\git\personal\bulk_rename\README.md
+- Processing statistics summary
