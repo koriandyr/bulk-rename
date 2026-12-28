@@ -5,7 +5,7 @@
 [![SAST](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/koriandyr/11652bed39b7fe5a00b8313460f88a89/raw/bulk-rename-sast.json)](https://github.com/koriandyr/bulk-rename/actions/workflows/ci.yml)
 [![SCA](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/koriandyr/11652bed39b7fe5a00b8313460f88a89/raw/bulk-rename-sca.json)](https://github.com/koriandyr/bulk-rename/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python Version](https://img.shields.io/badge/python-3.9%2B-blue)](https://www.python.org/downloads/)
+[![Python Version](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/downloads/)
 [![PyPI Package](https://img.shields.io/badge/PyPI-coming%20soon-lightgrey)](https://pypi.org/)
 
 > A Python package for intelligently batch renaming media files based on creation dates with automatic format conversion
@@ -61,73 +61,156 @@
 - [Development](#development)
 - [Contributing](#contributing)
 - [License](#license)
+- [Troubleshooting](#troubleshooting)
+
+## Requirements
+
+> **Install these before installing bulk-rename.** `pip` installs the Python
+> packages automatically, but it cannot install the external tools below.
+
+| Requirement | Version | Used for | Installed by |
+|---|---|---|---|
+| Python | 3.12 or newer (3.15 recommended) | Running the tool | You (see below) |
+| ImageMagick (`magick`) | 7.x | Converting `.heic` → `.jpg` | You (see below) |
+| FFmpeg (`ffmpeg`, `ffprobe`) | Any recent release | Converting `.mov` → `.mp4`, and reading video timestamps | You (see below) |
+| Pillow, send2trash, pywin32 (Windows only) | See `requirements.txt` | EXIF reading, Recycle Bin, Windows metadata | `pip`, automatically |
+
+**ImageMagick and FFmpeg must be on your `PATH`.** The tool runs `magick`,
+`ffmpeg` and `ffprobe` as commands, and checks for them at startup:
+
+- **`magick` / `ffmpeg` missing:** if the folder has `.heic` or `.mov` files to
+  convert, a `--commit` run stops **before making any changes** and names the
+  missing tool. A dry run shows a warning instead. To rename without
+  converting, use `--no-convert`.
+- **`ffprobe` missing:** the run continues with a warning. Videos whose
+  creation date can't be read another way (from Windows metadata, on Windows)
+  get their file system timestamp instead, which may be less accurate.
+
+### 1. Install Python
+
+- **Windows**: Use the installer from [python.org](https://www.python.org/downloads/windows/).
+  We don't recommend the
+  Microsoft Store version: it puts installed commands in a folder that isn't
+  on `PATH`, so `bulk-rename` isn't found after install.
+- **macOS**: `brew install python`
+- **Linux**: Use your distribution's `python3` package (3.12+), plus `python3-venv` on Debian/Ubuntu.
+
+### 2. Install ImageMagick and FFmpeg
+
+| Platform | Commands |
+|---|---|
+| **Windows** | `winget install ImageMagick.ImageMagick`<br>`winget install Gyan.FFmpeg` |
+| **macOS** | `brew install imagemagick ffmpeg` |
+| **Debian/Ubuntu** | `sudo apt-get install imagemagick ffmpeg` |
+| **Fedora/RHEL** | `sudo dnf install ImageMagick ffmpeg` |
+
+`ffprobe` ships with FFmpeg. You don't install it separately.
+
+You can also download installers from [imagemagick.org](https://imagemagick.org/script/download.php)
+and [ffmpeg.org](https://ffmpeg.org/download.html). If you do, make sure their
+`bin` folders are added to `PATH`.
+
+**Open a new terminal afterwards**, because a terminal that's already open
+won't see `PATH` changes. Then check all three commands:
+
+```bash
+magick -version
+ffmpeg -version
+ffprobe -version
+```
 
 ## Installation
 
-### Prerequisites
+### Option 1: Install as a Command with pipx (Recommended)
 
-**Required External Tools:**
+[pipx](https://pipx.pypa.io/) installs Python command-line tools in their own
+isolated environment and puts the command on your `PATH`. After installing,
+`bulk-rename` works in any terminal, from any folder, and after a reboot.
+You don't need to activate anything.
 
-- **ImageMagick** - For HEIC to JPEG conversion
-  - **Windows**: Download from [imagemagick.org](https://imagemagick.org/script/download.php)
-  - **macOS**: `brew install imagemagick`
-  - **Linux**: `sudo apt-get install imagemagick` or `sudo yum install ImageMagick`
+**1. Install pipx (one time):**
 
-- **FFmpeg** - For video processing and conversion
-  - **Windows**: Download from [ffmpeg.org](https://ffmpeg.org/download.html) or `choco install ffmpeg`
-  - **macOS**: `brew install ffmpeg`
-  - **Linux**: `sudo apt-get install ffmpeg` or `sudo yum install ffmpeg`
+| Platform | Commands |
+|---|---|
+| **Windows** | `py -m pip install --user pipx`<br>`py -m pipx ensurepath` |
+| **macOS** | `brew install pipx`<br>`pipx ensurepath` |
+| **Debian/Ubuntu** | `sudo apt-get install pipx`<br>`pipx ensurepath` |
 
-**Python Requirements:**
-- Python 3.9 or higher
-- pip package manager
+`ensurepath` adds pipx's command folder to your `PATH`. **Open a new terminal**
+afterwards. On Windows, use `py -m pipx` in place of `pipx` if the `pipx`
+command itself isn't found.
 
-### Installation Options
-
-#### Option 1: Install from Source (Recommended)
+**2. Install bulk-rename:**
 
 ```bash
-# Clone the repository
+pipx install git+https://github.com/koriandyr/bulk-rename.git
+```
+
+Or, from a cloned copy of the repository, run `pipx install .` in its folder.
+
+**Updating and removing:**
+
+```bash
+pipx reinstall bulk-rename   # pick up the latest version
+pipx uninstall bulk-rename
+```
+
+### Option 2: Install from Source into a Virtual Environment
+
+Use this option if you'd rather manage the environment yourself. The
+`bulk-rename` command is only available while the environment is active.
+
+**Windows (PowerShell or Command Prompt):**
+
+```powershell
 git clone https://github.com/koriandyr/bulk-rename.git
 cd bulk-rename
 
-# Install in development mode
-pip install -e .
+py -m venv .venv
+.venv\Scripts\activate
 
-# Or install as a package
 pip install .
 ```
 
-#### Option 2: Install from PyPI (Coming Soon)
+**macOS / Linux:**
 
 ```bash
-pip install bulk-rename
-```
-
-#### Option 3: Run Without Installation
-
-```bash
-# Clone the repository
 git clone https://github.com/koriandyr/bulk-rename.git
 cd bulk-rename
 
-# Install dependencies
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
 
-# Run as a module
+pip install .
+```
+
+Activate the environment again (`.venv\Scripts\activate` or
+`source .venv/bin/activate`) in each new terminal before running `bulk-rename`.
+If you're working on the code, use `pip install -e .` instead (see [Development](#development)).
+
+### Option 3: Install from PyPI (Coming Soon)
+
+```bash
+pipx install bulk-rename
+```
+
+### Option 4: Run Without Installing the Command
+
+Inside an activated virtual environment:
+
+```bash
+pip install -r requirements.txt
 python -m bulk_rename --folder /path/to/media/folder
 ```
 
 ### Verify Installation
 
 ```bash
-# Check that bulk-rename is available
 bulk-rename --help
-
-# Verify external dependencies
-magick --version
-ffmpeg -version
 ```
+
+If you see `'bulk-rename' is not recognized` or `command not found`, see
+[Troubleshooting](#troubleshooting).
 
 ## Quick Start
 
@@ -242,9 +325,12 @@ Logs are written to both console and file for convenient monitoring.
 
 ### Setup
 
-For development, install additional dependencies:
+For development, create and activate a virtual environment (see
+[Installation](#installation)), then install the package in editable mode with
+the dev dependencies:
 
 ```bash
+pip install -e .
 pip install -r requirements-dev.txt
 ```
 
@@ -384,8 +470,12 @@ The script is organized around three main phases:
 
 ### Common Issues
 
-1. **"magick command not found"**: Ensure ImageMagick is installed and in PATH
-2. **"ffmpeg command not found"**: Ensure FFmpeg is installed and in PATH
+1. **`'bulk-rename' is not recognized` / `command not found` after `pip install`**:
+   - If you installed with pipx: run `pipx ensurepath` (or `py -m pipx ensurepath`), then open a new terminal.
+   - If you installed into a virtual environment: activate it (`.venv\Scripts\activate` or `source .venv/bin/activate`).
+   - If you installed without a virtual environment, look for this pip warning: *"The script bulk-rename.exe is installed in '...\Scripts' which is not on PATH"*. Add that folder to `PATH`, or reinstall inside a virtual environment. This happens most often with the Microsoft Store version of Python.
+   - As a workaround, `python -m bulk_rename` always works.
+2. **"Required tool not found on PATH" or "ffprobe was not found on PATH"**: Install the missing tool (see [Requirements](#requirements)), then open a new terminal and confirm `magick -version` / `ffprobe -version` work.
 3. **Permission errors**: Ensure write access to the target folder
 4. **No files processed**: Check that files match supported formats and naming patterns
 5. **Tests fail on Windows**: Ensure pywin32 is properly installed (`pip install pywin32`)
@@ -397,5 +487,4 @@ Check the log file (`bulk_rename.log`) for detailed error messages and processin
 - Timestamp sources for each file
 - Skip reasons for files not processed
 - Detailed error messages with stack traces
-- Processing statistics summary</content>
-<parameter name="filePath">e:\git\personal\bulk_rename\README.md
+- Processing statistics summary

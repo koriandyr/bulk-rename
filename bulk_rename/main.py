@@ -35,6 +35,7 @@ import os
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from timeit import default_timer as timer
@@ -67,6 +68,11 @@ ALLOWED_SUFFIXES = IMG_FORMATS | VIDEO_FORMATS
 
 # Default number of worker threads for parallel metadata extraction
 MAX_WORKERS = 8
+
+# External tools needed to convert each source format
+CONVERSION_TOOLS = (('.heic', 'magick'), ('.mov', 'ffmpeg'))
+TOOL_INSTALL_HINT = ("See the Requirements section of the README for install steps, "
+                     "then open a new terminal.")
 
 
 @dataclass
@@ -294,7 +300,8 @@ def extract_video_timestamp(video_path: Path,
                          video_path.name,
                          utc_dt.isoformat())
             return utc_dt, 'ffprobe'
-    except subprocess.CalledProcessError as e:
+    # OSError: ffprobe not installed; ValueError: empty/unparseable output
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
         logger.warning("%s ffprobe failed: %s, using fallback timestamp",
                        video_path.name,
                        e)
@@ -403,7 +410,7 @@ def convert_heic_to_jpg(src_path: Path,
                     "Conversion failed: %s not found after conversion", dst_path.name
                 )
                 return None
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, OSError) as e:
             logger.error("Conversion failed for %s: %s", src_path.name, e)
             return None
     else:
@@ -438,7 +445,12 @@ def convert_mov_to_mp4(src_path: Path,
     ]
 
     if commit:
-        result = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            result = subprocess.run(cmd, check=False,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as e:
+            logger.error("Conversion failed for %s: %s", src_path.name, e)
+            return None
         if result.returncode == 0 and dst_path.exists() and dst_path.stat().st_size > 100000:
             logger.info("Conversion successful: %s", dst_path.name)
             try:
@@ -665,6 +677,51 @@ def log_summary(metadata_list: list[FileMetadata],
     logger.info("Finished in %s seconds", stats.elapsed)
 
 
+def check_external_tools(suffixes: set[str],
+                         commit: bool,
+                         no_convert: bool,
+                         logger: logging.Logger) -> bool:
+    """Check that the external tools this run needs are on PATH.
+
+    Only tools needed for the file types present are checked. A missing
+    conversion tool stops a commit run before any changes are made, and is a
+    warning in dry-run mode. A missing ffprobe is always a warning, because
+    video timestamps can fall back to file system timestamps.
+
+    Args:
+        suffixes: Lower-case file extensions present in the folder.
+        commit: True if changes will be written to disk.
+        no_convert: True if conversion is disabled.
+        logger: Logger instance.
+
+    Returns:
+        bool: False if processing must stop, True otherwise.
+    """
+    if suffixes & VIDEO_FORMATS and shutil.which('ffprobe') is None:
+        logger.warning("ffprobe was not found on PATH. Videos whose creation date "
+                       "cannot be read another way will use file system timestamps. %s",
+                       TOOL_INSTALL_HINT)
+
+    if no_convert:
+        return True
+
+    missing = [tool for suffix, tool in CONVERSION_TOOLS
+               if suffix in suffixes and shutil.which(tool) is None]
+    if not missing:
+        return True
+
+    names = ', '.join(missing)
+    if commit:
+        logger.error("Required tool not found on PATH: %s. No changes were made. %s "
+                     "To rename without converting, use --no-convert.",
+                     names, TOOL_INSTALL_HINT)
+        return False
+
+    logger.warning("Tool needed for conversion not found on PATH: %s. "
+                   "A --commit run will stop before making changes. %s",
+                   names, TOOL_INSTALL_HINT)
+    return True
+
 def process_folder(folder: str,
                    commit: bool,
                    logger: logging.Logger,
@@ -690,7 +747,7 @@ def process_folder(folder: str,
         force (bool): If True, re-rename files already in the correct format.
 
     Returns:
-        int: Exit code. Returns 0 on success.
+        int: Exit code. Returns 0 on success, 1 if a required external tool is missing.
     """
     start = timer()
     logger.info('Processing folder: %s', folder)
@@ -699,6 +756,10 @@ def process_folder(folder: str,
     # Use list comprehension with early suffix filtering to reduce unnecessary processing
     file_list = [f for f in folder_path.iterdir()
                  if f.is_file() and f.suffix.lower() in ALLOWED_SUFFIXES]
+
+    suffixes = {f.suffix.lower() for f in file_list}
+    if not check_external_tools(suffixes, commit, no_convert, logger):
+        return 1
 
     metadata_list = collect_file_metadata(file_list=file_list, logger=logger)
     heic_count, mov_count = convert_files(metadata_list, commit, logger, no_convert)

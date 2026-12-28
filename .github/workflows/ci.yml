@@ -11,7 +11,7 @@ on:
 # This pipeline validates the bulk_rename package across multiple dimensions:
 # 1. Security scanning (Bandit, Safety, Semgrep)
 # 2. Multi-platform testing (Linux, macOS, Windows)
-# 3. Multi-Python version testing (3.9-3.12)
+# 3. Multi-Python version testing (3.12-3.15; 3.15 primary)
 # 4. Package validation and build testing
 # 5. Code quality (pylint, coverage, tests)
 #
@@ -45,7 +45,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
-        python-version: '3.11'
+        python-version: '3.15'
         cache: 'pip'
 
     - name: Install security scanning tools
@@ -831,7 +831,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
-        python-version: '3.11'
+        python-version: '3.15'
         cache: 'pip'
 
     - name: Install project dependencies for scanning
@@ -1091,19 +1091,19 @@ jobs:
         include:
           # Windows - full Python version coverage (primary platform)
           - os: windows-latest
-            python-version: '3.9'
-          - os: windows-latest
-            python-version: '3.10'
-          - os: windows-latest
-            python-version: '3.11'
-          - os: windows-latest
             python-version: '3.12'
+          - os: windows-latest
+            python-version: '3.13'
+          - os: windows-latest
+            python-version: '3.14'
+          - os: windows-latest
+            python-version: '3.15'
           # Linux - latest Python only (cross-platform validation)
           - os: ubuntu-latest
-            python-version: '3.12'
+            python-version: '3.15'
           # macOS - latest Python only (cross-platform validation)
           - os: macos-latest
-            python-version: '3.12'
+            python-version: '3.15'
 
     steps:
     - name: Checkout code
@@ -1199,7 +1199,7 @@ jobs:
 
     - name: Upload build artifacts
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-      if: always() && matrix.os == 'windows-latest' && matrix.python-version == '3.12'
+      if: always() && matrix.os == 'windows-latest' && matrix.python-version == '3.15'
       with:
         name: package-build-${{ matrix.os }}-${{ matrix.python-version }}
         path: dist/
@@ -1239,9 +1239,9 @@ jobs:
         fi
 
         echo "✅ Package validation PASSED on all platforms:"
-        echo "  - Windows: Python 3.9, 3.10, 3.11, 3.12"
-        echo "  - Ubuntu: Python 3.12"
-        echo "  - macOS: Python 3.12"
+        echo "  - Windows: Python 3.12, 3.13, 3.14, 3.15"
+        echo "  - Ubuntu: Python 3.15"
+        echo "  - macOS: Python 3.15"
         echo ""
         echo "=================================="
 
@@ -1332,9 +1332,9 @@ jobs:
           if (allPassed) {
             comment += '### ✅ All platforms passed!\n\n';
             comment += 'The package builds, validates, and installs correctly on:\n';
-            comment += '- **Windows**: Python 3.9, 3.10, 3.11, 3.12\n';
-            comment += '- **Ubuntu**: Python 3.12\n';
-            comment += '- **macOS**: Python 3.12\n';
+            comment += '- **Windows**: Python 3.12, 3.13, 3.14, 3.15\n';
+            comment += '- **Ubuntu**: Python 3.15\n';
+            comment += '- **macOS**: Python 3.15\n';
           } else {
             comment += '### ❌ Some platforms failed\n\n';
             comment += 'Please review the failed jobs above and check the detailed logs in the Actions tab.\n';

@@ -64,7 +64,7 @@ What actually happened
 
 ## Environment
 - OS: [e.g., Windows 11, macOS 13, Ubuntu 22.04]
-- Python version: [e.g., 3.11.2]
+- Python version: [e.g., 3.15.2]
 - bulk-rename version: [e.g., 1.0.0]
 - ImageMagick version: [output of `magick --version`]
 - FFmpeg version: [output of `ffmpeg -version`]
@@ -95,24 +95,39 @@ Documentation improvements are always welcome! This includes:
 
 ### Prerequisites
 
-- Python 3.9 or higher
+- Python 3.12 or higher (3.15 recommended; CI's lint and coverage gates run on 3.15)
 - Git
-- ImageMagick
-- FFmpeg
+- ImageMagick (`magick`) and FFmpeg (`ffmpeg`, `ffprobe`) on your `PATH`
+
+The tests mock the external tools, so they pass without ImageMagick or FFmpeg.
+Running the tool against real files does need them. See the README's
+[Requirements](README.md#requirements) section for per-platform install
+commands and how to verify them.
 
 ### Setup Steps
 
-1. **Install development dependencies:**
+1. **Create and activate a virtual environment:**
+   ```bash
+   # Windows
+   py -m venv .venv
+   .venv\Scripts\activate
+
+   # macOS / Linux
+   python3 -m venv .venv
+   source .venv/bin/activate
+   ```
+
+2. **Install development dependencies:**
    ```bash
    pip install -r requirements-dev.txt
    ```
 
-2. **Install the package in editable mode:**
+3. **Install the package in editable mode:**
    ```bash
    pip install -e .
    ```
 
-3. **Verify your setup:**
+4. **Verify your setup:**
    ```bash
    # Run tests
    pytest tests/test_bulk_rename.py -v

@@ -35,6 +35,7 @@ from bulk_rename.main import (
     FileMetadata,
     ProcessingStats,
     _extract_single_file_metadata,
+    check_external_tools,
     collect_file_metadata,
     convert_files,
     convert_heic_to_jpg,
@@ -1343,6 +1344,109 @@ class TestProcessFolder:
             call_args = mock_collect.call_args[1]["file_list"]
             assert len(call_args) == 1
             assert call_args[0].suffix == ".jpg"
+
+    def test_missing_tool_on_commit_stops_before_changes(self, mock_logger, tmp_path):
+        (tmp_path / "IMG_0001.heic").write_bytes(b"heic")
+
+        with patch("bulk_rename.main.shutil.which", return_value=None):
+            with patch("bulk_rename.main.collect_file_metadata") as mock_collect:
+                with patch("bulk_rename.main.convert_files") as mock_convert:
+                    with patch("bulk_rename.main.rename_files") as mock_rename:
+                        result = process_folder(str(tmp_path), commit=True,
+                                                logger=mock_logger)
+
+        assert result == 1
+        mock_collect.assert_not_called()
+        mock_convert.assert_not_called()
+        mock_rename.assert_not_called()
+
+
+# =============================================================================
+# Tests for check_external_tools
+# =============================================================================
+
+def _which_missing(*missing):
+    """Build a shutil.which replacement that reports the given tools as missing."""
+    return lambda tool: None if tool in missing else f"/usr/bin/{tool}"
+
+
+class TestCheckExternalTools:
+    """Test check_external_tools function."""
+
+    def test_images_only_needs_no_tools(self, mock_logger):
+        with patch("bulk_rename.main.shutil.which", return_value=None) as mock_which:
+            assert check_external_tools({".jpg", ".png"}, True, False, mock_logger)
+        mock_which.assert_not_called()
+
+    def test_all_tools_present(self, mock_logger):
+        with patch("bulk_rename.main.shutil.which", side_effect=_which_missing()):
+            assert check_external_tools({".heic", ".mov"}, True, False, mock_logger)
+        mock_logger.warning.assert_not_called()
+        mock_logger.error.assert_not_called()
+
+    def test_missing_ffprobe_warns_but_continues(self, mock_logger):
+        with patch("bulk_rename.main.shutil.which", side_effect=_which_missing("ffprobe")):
+            assert check_external_tools({".mp4"}, True, False, mock_logger)
+        assert "ffprobe" in mock_logger.warning.call_args[0][0]
+        mock_logger.error.assert_not_called()
+
+    def test_missing_converter_on_commit_is_fatal(self, mock_logger):
+        with patch("bulk_rename.main.shutil.which", side_effect=_which_missing("magick")):
+            assert not check_external_tools({".heic", ".mov"}, True, False, mock_logger)
+        assert mock_logger.error.call_args[0][1] == "magick"
+
+    def test_missing_converter_on_dry_run_warns(self, mock_logger):
+        with patch("bulk_rename.main.shutil.which", side_effect=_which_missing("ffmpeg")):
+            assert check_external_tools({".mov"}, False, False, mock_logger)
+        mock_logger.error.assert_not_called()
+        assert mock_logger.warning.call_args[0][1] == "ffmpeg"
+
+    def test_no_convert_skips_converter_check(self, mock_logger):
+        with patch("bulk_rename.main.shutil.which",
+                   side_effect=_which_missing("magick", "ffmpeg")):
+            assert check_external_tools({".heic", ".mov"}, True, True, mock_logger)
+        mock_logger.error.assert_not_called()
+
+    def test_missing_ffprobe_falls_back_to_file_timestamp(self, mock_logger, tmp_path):
+        test_file = tmp_path / "VID_0001.mp4"
+        test_file.write_bytes(b"video")
+
+        with patch("bulk_rename.main.WINDOWS_AVAILABLE", False):
+            with patch("bulk_rename.main.subprocess.run",
+                       side_effect=FileNotFoundError("ffprobe")):
+                result, source = extract_video_timestamp(test_file, mock_logger)
+
+        assert isinstance(result, datetime)
+        assert source == "fallback"
+
+    def test_unparseable_ffprobe_output_falls_back(self, mock_logger, tmp_path):
+        test_file = tmp_path / "VID_0001.mp4"
+        test_file.write_bytes(b"video")
+
+        with patch("bulk_rename.main.WINDOWS_AVAILABLE", False):
+            with patch("bulk_rename.main.subprocess.run",
+                       return_value=MagicMock(stdout="")):
+                _result, source = extract_video_timestamp(test_file, mock_logger)
+
+        assert source == "fallback"
+
+    def test_missing_magick_conversion_returns_none(self, mock_logger, tmp_path):
+        src = tmp_path / "test.heic"
+        src.write_bytes(b"heic")
+
+        with patch("bulk_rename.main.subprocess.run",
+                   side_effect=FileNotFoundError("magick")):
+            assert convert_heic_to_jpg(src, commit=True, logger=mock_logger) is None
+        assert src.exists()
+
+    def test_missing_ffmpeg_conversion_returns_none(self, mock_logger, tmp_path):
+        src = tmp_path / "test.mov"
+        src.write_bytes(b"mov")
+
+        with patch("bulk_rename.main.subprocess.run",
+                   side_effect=FileNotFoundError("ffmpeg")):
+            assert convert_mov_to_mp4(src, commit=True, logger=mock_logger) is None
+        assert src.exists()
 
 
 # =============================================================================
